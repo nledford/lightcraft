@@ -110,6 +110,9 @@ impl Limits<'_> {
 const TICK: Duration = Duration::from_millis(250);
 /// Longest status line + headers accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// Most interim (1xx) responses read before the final one. A server sends one or two (100 Continue, 103 Early
+/// Hints); one that keeps sending them would otherwise hold the request in its heads.
+const MAX_INTERIM: usize = 16;
 
 enum Stream {
     Plain(TcpStream),
@@ -120,8 +123,18 @@ fn is_timeout(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Roots a test trusts on its own thread in place of the public ones (its test CA), so it can talk TLS to a local
+    /// server; per thread, so tests running side by side never see each other's, and cleared again by the guard
+    /// `tests_tls::trust_test_ca` returns.
+    static TEST_ROOTS: std::cell::RefCell<Option<rustls::RootCertStore>> = const { std::cell::RefCell::new(None) };
+}
+
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, HttpError> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    #[cfg(test)]
+    let roots = TEST_ROOTS.with(|r| r.borrow().clone()).unwrap_or(roots);
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| HttpError::Tls(e.to_string()))?
@@ -503,6 +516,7 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     let mut stream = Stream::connect(url, limits)?;
     stream.write_all(req.as_bytes(), limits)?;
     let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
+    let mut interim = 0;
     let (status, headers) = loop {
         let status_line = conn.line(MAX_HEAD, limits)?;
         let mut parts = status_line.split_whitespace();
@@ -527,6 +541,10 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
             }
         }
         if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > MAX_INTERIM {
+                return Err(HttpError::Protocol(format!("more than {MAX_INTERIM} interim (1xx) responses")));
+            }
             continue;
         }
         break (status, headers);
@@ -546,6 +564,9 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
     };
     Ok(Response { status, headers, conn, body })
 }
+
+#[cfg(test)]
+mod tests_tls;
 
 #[cfg(test)]
 mod tests_connect {
@@ -583,6 +604,39 @@ mod tests_connect {
         assert!(matches!(r, Err(HttpError::TooSlow)), "{:?}", r.err());
         assert!(t.elapsed() < Duration::from_secs(3), "stopped near the deadline: {:?}", t.elapsed());
         drop(server);
+    }
+
+    /// A server that answers with interim (1xx) heads one after another is refused after a few, rather than kept
+    /// reading heads for as long as it sends them (issue #5372); a couple of Early Hints are still followed.
+    #[test]
+    fn endless_interim_responses_are_refused() {
+        use std::io::{BufRead, Write};
+        let serve = |interim: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut request = std::io::BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+                    line.clear();
+                }
+                for _ in 0..interim {
+                    if s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n").is_err() {
+                        return;
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            });
+            let cancel = AtomicBool::new(false);
+            let url = Url::parse(&format!("http://127.0.0.1:{port}/t")).unwrap();
+            let r = get(&url, &[], &limits(&cancel)).map(|r| r.status);
+            let _ = server.join();
+            r
+        };
+        assert_eq!(serve(2).unwrap(), 200, "a couple of Early Hints, then the response");
+        let r = serve(10_000);
+        assert!(matches!(&r, Err(HttpError::Protocol(m)) if m.contains("interim")), "{r:?}");
     }
 
     /// A name lookup that hangs is given up on at the connect timeout, and Cancel stops it at once (issue #1532).

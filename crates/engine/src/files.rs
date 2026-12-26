@@ -32,7 +32,11 @@ pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_v
 use preview::PLAN_PREFIX;
 pub(crate) use preview::decode_raw_preview;
 pub use preview::{PreviewRead, embedded_preview_srgb, fs_preview_loader, load_embedded_preview, preview_window};
-pub use probe::{embedded_lens, probe_bytes};
+pub(crate) use probe::embedded_packet;
+pub use probe::{
+    PreviewOnlyCause, RAW_SAMPLE_GUIDANCE, RAW_SAMPLE_URL, embedded_lens, preview_only_cause, preview_only_damage, preview_only_damaged, probe_bytes,
+    raw_sample_offered, raw_sample_original_found, raw_sample_wanted,
+};
 #[cfg(test)]
 use probe::{meta_of, preview_reason};
 
