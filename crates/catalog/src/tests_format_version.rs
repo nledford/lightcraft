@@ -766,8 +766,9 @@ fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, add a row to `journal::FORMATS` (flagged `NEW_OP`, naming the op), the
-/// variant here under the new number and a sample of it to the list below. A format that only adds
-/// serialized fields is a `FIELDS` row instead.
+/// variant here under the new number and a sample of it to the list below (a variant that is neither
+/// sampled nor one of format 1's fails the test too). A format that only adds serialized fields is a
+/// `FIELDS` row instead.
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -845,6 +846,54 @@ fn op_variants_are_versioned() {
     }
     versions.sort_unstable();
     versions.dedup();
+    // every variant is either sampled above (a later format's op) or one of format 1's: the tags serde knows
+    // are read off its unknown-variant error, so a new variant cannot slip past by being left out of the sample list
+    const FORMAT_1: [&str; 29] = [
+        "addPhoto",
+        "removePhoto",
+        "setRating",
+        "setFlag",
+        "setLabel",
+        "setDevelop",
+        "setMeta",
+        "setDeleted",
+        "setLocal",
+        "setVersions",
+        "setHistory",
+        "pushHistory",
+        "addAlbum",
+        "removeAlbum",
+        "renameAlbum",
+        "moveAlbum",
+        "setAlbumPhotos",
+        "setAlbumCover",
+        "setAlbumRules",
+        "addStack",
+        "removeStack",
+        "setStack",
+        "setCaptured",
+        "setAnalysis",
+        "setFile",
+        "relink",
+        "setContent",
+        "setLabelName",
+        "batch",
+    ];
+    let error = serde_json::from_str::<Op>(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let listed = error.split_once("expected one of ").unwrap_or_else(|| panic!("no list of variants in: {error}")).1;
+    let mut known: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
+    let mut accounted: Vec<String> = FORMAT_1.iter().map(|t| t.to_string()).collect();
+    for op in &added {
+        assert_ne!(since(op), 1, "{op:?} was added after format 1");
+        accounted.push(serde_json::to_value(op).unwrap()["op"].as_str().unwrap().to_string());
+    }
+    known.sort_unstable();
+    accounted.sort_unstable();
+    assert_eq!(
+        known,
+        accounted.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every op is a format 1 op or has a sample in `added` (and so a row naming it)"
+    );
     let flagged: Vec<u32> = FORMATS.iter().filter(|f| f.here && f.adds_op).map(|f| f.version).collect();
     assert_eq!(versions, flagged, "the formats that say they add an op are the ones that do");
 }

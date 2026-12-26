@@ -853,10 +853,17 @@ fn fixture_snapshot() -> Catalog {
 }
 
 /// Writes this build's fixture, `fixtures/v<VERSION>-catalog.*`: the fixture library as this
-/// build saves it, snapshot and log. Run it once, when a format is new: put two empty files there
-/// (the tests include them), then
-/// `cargo test -p lightcraft-catalog write_this_formats_fixture -- --ignored`. The files are then
-/// what that build wrote, and are never written again.
+/// build saves it, snapshot and log. Run it once, when a format is new:
+/// 1. add what the format adds to `fixture_ops`, gated from its number on (the snapshot takes no
+///    version, so without this the fixture holds nothing the format added, and the fixture test
+///    still passes);
+/// 2. add the format's arm to `tests_format_version::fixture`, naming the two files (without it
+///    `every_format_has_a_fixture_that_opens_as_it_was` fails with "has no fixture", and the
+///    writer refuses to run once the files are written);
+/// 3. put the two empty files there (the arm includes them), then run
+///    `cargo test -p lightcraft-catalog write_this_formats_fixture -- --ignored`.
+///
+/// The files are then what that build wrote, and are never written again.
 #[test]
 #[ignore = "writes fixtures/v<VERSION>-catalog.*"]
 fn write_this_formats_fixture() {
